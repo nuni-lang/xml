@@ -1,0 +1,725 @@
+module Xml.Tokens exposing (Read(..), Token(..), next)
+
+{-| Reads one piece of XML 1.0 (<https://www.w3.org/TR/xml/>) at a time.
+-}
+
+import Bytes exposing (Bytes)
+import Set
+
+
+type Token
+    = Start String (List ( String, String )) Bool -- Whether it ends at once.
+    | End String
+    | Words String Bool -- Whether it is written so, without references or `CDATA`.
+    | Comment String
+    | Instruction String String
+    | Declaration (Maybe String) -- With the encoding it says.
+    | Doctype
+
+
+type Read
+    = Read Token Int
+    | Missing -- The bytes end before it does.
+    | Wrong Int String
+
+
+type alias Step a =
+    Result Read ( a, Int )
+
+
+{-| The one at `i`, which is before the end. Texts are not cut: unless these are the last bytes, one ends before a `<`.
+-}
+next : Bool -> Bytes -> Int -> Read
+next isLast bytes i =
+    if byteAt i bytes /= 60 then
+        case Bytes.indexOf lessThan i bytes of
+            Just end ->
+                words bytes i end
+
+            Nothing ->
+                if isLast then
+                    words bytes i (Bytes.width bytes)
+
+                else
+                    Missing
+
+    else
+        case byteAt (i + 1) bytes of
+            47 ->
+                name bytes (i + 2)
+                    |> Result.andThen
+                        (\( tag, end ) ->
+                            let
+                                after =
+                                    spaces bytes end
+                            in
+                            expect bytes after 62 ">" |> Result.map (\last -> ( End tag, last ))
+                        )
+                    |> read
+
+            33 ->
+                special bytes i
+
+            63 ->
+                instruction bytes i
+
+            _ ->
+                name bytes (i + 1) |> Result.andThen (\( tag, end ) -> attributes bytes end tag []) |> read
+
+
+read : Step Token -> Read
+read step =
+    case step of
+        Ok ( token, end ) ->
+            Read token end
+
+        Err other ->
+            other
+
+
+{-| -1 after the end.
+-}
+byteAt : Int -> Bytes -> Int
+byteAt i bytes =
+    Bytes.get i bytes |> Maybe.withDefault -1
+
+
+lessThan : Bytes
+lessThan =
+    Bytes.fromString "<"
+
+
+part : Int -> Int -> Bytes -> String
+part start end bytes =
+    Bytes.toStringLossy (Bytes.slice start end bytes)
+
+
+isSpace : Int -> Bool
+isSpace byte =
+    byte == 32 || byte == 10 || byte == 9 || byte == 13
+
+
+spaces : Bytes -> Int -> Int
+spaces bytes i =
+    if isSpace (byteAt i bytes) then
+        spaces bytes (i + 1)
+
+    else
+        i
+
+
+expect : Bytes -> Int -> Int -> String -> Result Read Int
+expect bytes i byte what =
+    if byteAt i bytes == byte then
+        Ok (i + 1)
+
+    else
+        unexpected bytes i ("expected `" ++ what ++ "`")
+
+
+unexpected : Bytes -> Int -> String -> Result Read a
+unexpected bytes i reason =
+    if i >= Bytes.width bytes then
+        Err Missing
+
+    else
+        Err (Wrong i reason)
+
+
+
+-- NAMES
+
+
+name : Bytes -> Int -> Step String
+name bytes i =
+    let
+        end =
+            Bytes.indexOfNone nameBytes i bytes |> Maybe.withDefault (Bytes.width bytes)
+    in
+    if end >= Bytes.width bytes then
+        Err Missing
+
+    else if byteAt end bytes >= 128 then
+        case Bytes.indexOfAny nameEnds end bytes of
+            Just last ->
+                let
+                    found =
+                        part i last bytes
+                in
+                if startsName found && String.all isNameChar found then
+                    Ok ( found, last )
+
+                else
+                    Err (Wrong i "expected a name")
+
+            Nothing ->
+                Err Missing
+
+    else
+        let
+            first =
+                byteAt i bytes
+        in
+        if end == i || first == 45 || first == 46 || first >= 48 && first <= 57 then
+            Err (Wrong i "expected a name")
+
+        else
+            Ok ( part i end bytes, end )
+
+
+nameBytes : Bytes
+nameBytes =
+    Bytes.fromString "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:"
+
+
+nameEnds : Bytes
+nameEnds =
+    Bytes.fromString " \n\t\u{000D}/>=<&?;\"'"
+
+
+startsName : String -> Bool
+startsName text =
+    case String.uncons text of
+        Just ( c, _ ) ->
+            isNameChar c && not (Char.isDigit c || c == '-' || c == '.' || c == '\u{00B7}' || c >= '\u{0300}' && c <= '\u{036F}' || c == '\u{203F}' || c == '\u{2040}')
+
+        Nothing ->
+            False
+
+
+isNameChar : Char -> Bool
+isNameChar c =
+    Char.isAlphaNum c
+        && c
+        < '\u{0080}'
+        || List.member c [ '-', '_', '.', ':', '\u{00B7}', '\u{203F}', '\u{2040}', '\u{200C}', '\u{200D}' ]
+        || List.any (\( from, to ) -> c >= from && c <= to)
+            [ ( '\u{00C0}', '\u{00D6}' )
+            , ( '\u{00D8}', '\u{00F6}' )
+            , ( '\u{00F8}', '\u{037D}' )
+            , ( '\u{037F}', '\u{1FFF}' )
+            , ( '\u{2070}', '\u{218F}' )
+            , ( '\u{2C00}', '\u{2FEF}' )
+            , ( '\u{3001}', '\u{D7FF}' )
+            , ( '\u{F900}', '\u{FDCF}' )
+            , ( '\u{FDF0}', '\u{FFFD}' )
+            , ( '\u{10000}', '\u{EFFFF}' )
+            ]
+
+
+
+-- TAGS
+
+
+attributes : Bytes -> Int -> String -> List ( String, String ) -> Step Token
+attributes bytes at tag before =
+    let
+        i =
+            spaces bytes at
+    in
+    case byteAt i bytes of
+        62 ->
+            started tag before False (i + 1)
+
+        47 ->
+            expect bytes (i + 1) 62 ">" |> Result.andThen (started tag before True)
+
+        _ ->
+            if i == at then
+                unexpected bytes i "expected a space, `/>` or `>`"
+
+            else
+                do
+                    ( key, end ) <- name bytes i
+                    after <- expect bytes (spaces bytes end) 61 "="
+                    ( value, last ) <- quoted bytes (spaces bytes after)
+                    decoded <- decode True bytes (spaces bytes after + 1) value
+                    if List.length before < 16 && List.any (\( other, _ ) -> other == key) before then
+                        Err (Wrong i ("the attribute `" ++ key ++ "` is there twice"))
+
+                    else
+                        attributes bytes last tag (List.push ( key, decoded ) before)
+
+
+{-| Few are compared as they come, and many here.
+-}
+started : String -> List ( String, String ) -> Bool -> Int -> Step Token
+started tag all isEmpty end =
+    if List.length all > 16 && Set.size (Set.fromList (List.map Tuple.first all)) /= List.length all then
+        Err (Wrong (end - 1) "an attribute is there twice")
+
+    else
+        Ok ( Start tag all isEmpty, end )
+
+
+{-| What is in quotes, as it is.
+-}
+quoted : Bytes -> Int -> Step Bytes
+quoted bytes i =
+    let
+        quote =
+            byteAt i bytes
+    in
+    if quote /= 34 && quote /= 39 then
+        unexpected bytes i "expected a value in quotes"
+
+    else
+        case Bytes.indexOf (Bytes.slice i (i + 1) bytes) (i + 1) bytes of
+            Just end ->
+                Ok ( Bytes.slice (i + 1) end bytes, end + 1 )
+
+            Nothing ->
+                Err Missing
+
+
+
+-- TEXTS
+
+
+words : Bytes -> Int -> Int -> Read
+words bytes i end =
+    let
+        text =
+            Bytes.slice i end bytes
+    in
+    case Bytes.indexOf cdataEnd 0 text of
+        Just at ->
+            Wrong (i + at) "`]]>` in a text; its `>` is written `&gt;`"
+
+        Nothing ->
+            case decode False bytes i text of
+                Ok decoded ->
+                    Read (Words decoded (Bytes.indexOf ampersand 0 text == Nothing)) end
+
+                Err other ->
+                    other
+
+
+ampersand : Bytes
+ampersand =
+    Bytes.fromString "&"
+
+
+cdataEnd : Bytes
+cdataEnd =
+    Bytes.fromString "]]>"
+
+
+{-| A text without references. `start` is where it is in `bytes`. In a value all spaces become ` `.
+-}
+decode : Bool -> Bytes -> Int -> Bytes -> Result Read String
+decode isValue bytes start text =
+    if Bytes.indexOfAny (if isValue then inValues else inTexts) 0 text == Nothing then
+        plain start text
+
+    else
+        decodeFrom isValue start text 0 ""
+
+
+inValues : Bytes
+inValues =
+    Bytes.fromString "&<\n\t\u{000D}"
+
+
+inTexts : Bytes
+inTexts =
+    Bytes.fromString "&\u{000D}"
+
+
+decodeFrom : Bool -> Int -> Bytes -> Int -> String -> Result Read String
+decodeFrom isValue start text i before =
+    case Bytes.indexOfAny (if isValue then inValues else inTexts) i text of
+        Nothing ->
+            plain (start + i) (Bytes.slice i (Bytes.width text) text) |> Result.map (\last -> before ++ last)
+
+        Just at ->
+            do
+                piece <- plain (start + i) (Bytes.slice i at text)
+                let
+                    all =
+                        before ++ piece
+                case byteAt at text of
+                    38 ->
+                        reference (start + at) text (at + 1) |> Result.andThen (\( c, end ) -> decodeFrom isValue start text end (all ++ c))
+
+                    60 ->
+                        Err (Wrong (start + at) "`<` in a value; it is written `&lt;`")
+
+                    13 ->
+                        decodeFrom isValue
+                            start
+                            text
+                            (if byteAt (at + 1) text == 10 then
+                                at + 2
+
+                             else
+                                at + 1
+                            )
+                            (all
+                                ++
+                                    (if isValue then
+                                        " "
+
+                                     else
+                                        "\n"
+                                    )
+                            )
+
+                    _ ->
+                        decodeFrom isValue start text (at + 1) (all ++ " ")
+
+
+{-| As it is, if it has no character that XML does not allow.
+-}
+plain : Int -> Bytes -> Result Read String
+plain start text =
+    case Bytes.indexOfAny forbidden 0 text of
+        Just at ->
+            Err (Wrong (start + at) "a control character, which XML does not have")
+
+        Nothing ->
+            case Bytes.indexOf noncharacters 0 text |> Maybe.andThen (\at -> if byteAt (at + 2) text >= 190 then Just at else Nothing) of
+                Just at ->
+                    Err (Wrong (start + at) "a character that XML does not have")
+
+                Nothing ->
+                    case Bytes.toString text of
+                        Just valid ->
+                            Ok valid
+
+                        Nothing ->
+                            Err (Wrong start "a text that is not UTF-8")
+
+
+forbidden : Bytes
+forbidden =
+    Bytes.fromList (List.filter (\byte -> not (isSpace byte)) (List.range 0 31))
+
+
+{-| How U+FFFE and U+FFFF begin.
+-}
+noncharacters : Bytes
+noncharacters =
+    Bytes.fromList [ 0xEF, 0xBF ]
+
+
+reference : Int -> Bytes -> Int -> Step String
+reference start text i =
+    case Bytes.indexOf semicolon i text of
+        Nothing ->
+            Err (Wrong start "`&` alone; it is written `&amp;`")
+
+        Just end ->
+            case part i end text of
+                "amp" ->
+                    Ok ( "&", end + 1 )
+
+                "lt" ->
+                    Ok ( "<", end + 1 )
+
+                "gt" ->
+                    Ok ( ">", end + 1 )
+
+                "quot" ->
+                    Ok ( "\"", end + 1 )
+
+                "apos" ->
+                    Ok ( "'", end + 1 )
+
+                other ->
+                    if String.startsWith "#" other then
+                        case codeOf other of
+                            Just c ->
+                                Ok ( String.fromChar c, end + 1 )
+
+                            Nothing ->
+                                Err (Wrong start ("`&" ++ String.left 20 other ++ ";` is no character that XML has"))
+
+                    else if startsName other && String.all isNameChar other then
+                        Err (Wrong start ("the entity `" ++ String.left 40 other ++ "` is not known; those that a DOCTYPE declares are not read"))
+
+                    else
+                        Err (Wrong start "`&` alone; it is written `&amp;`")
+
+
+semicolon : Bytes
+semicolon =
+    Bytes.fromString ";"
+
+
+codeOf : String -> Maybe Char
+codeOf word =
+    let
+        code =
+            if String.startsWith "#x" word then
+                digitsOf 16 (String.dropLeft 2 word)
+
+            else
+                digitsOf 10 (String.dropLeft 1 word)
+    in
+    if code == 9 || code == 10 || code == 13 || code >= 32 && code < 0xD800 || code >= 0xE000 && code < 0xFFFE || code >= 0x00010000 && code <= 0x0010FFFF then
+        Just (Char.fromCode code)
+
+    else
+        Nothing
+
+
+{-| -1 for no number, or one that is too large.
+-}
+digitsOf : Int -> String -> Int
+digitsOf base digits =
+    if digits == "" then
+        -1
+
+    else
+        String.foldl
+            (\c n ->
+                let
+                    value =
+                        if Char.isDigit c then
+                            Char.toCode c - 48
+
+                        else if Char.isHexDigit c then
+                            Char.toCode (Char.toLower c) - 87
+
+                        else
+                            99
+                in
+                if n < 0 || value >= base || n > 0x0010FFFF then
+                    -1
+
+                else
+                    n * base + value
+            )
+            0
+            digits
+
+
+
+-- COMMENTS AND OTHERS
+
+
+special : Bytes -> Int -> Read
+special bytes i =
+    if startsWith "<!--" bytes i then
+        case Bytes.indexOf (Bytes.fromString "--") (i + 4) bytes of
+            Nothing ->
+                Missing
+
+            Just end ->
+                case byteAt (end + 2) bytes of
+                    62 ->
+                        verbatim bytes (i + 4) end (end + 3) Comment
+
+                    _ ->
+                        if end + 2 >= Bytes.width bytes then
+                            Missing
+
+                        else
+                            Wrong end "`--` in a comment"
+
+    else if startsWith "<![CDATA[" bytes i then
+        case Bytes.indexOf cdataEnd (i + 9) bytes of
+            Nothing ->
+                Missing
+
+            Just end ->
+                verbatim bytes (i + 9) end (end + 3) (\text -> Words text False)
+
+    else if startsWith "<!DOCTYPE" bytes i then
+        doctype bytes i
+
+    else if Bytes.width bytes - i < 9 then
+        Missing
+
+    else
+        Wrong i "expected a comment, `<![CDATA[` or `<!DOCTYPE`"
+
+
+startsWith : String -> Bytes -> Int -> Bool
+startsWith text bytes i =
+    Bytes.slice i (i + String.length text) bytes == Bytes.fromString text
+
+
+verbatim : Bytes -> Int -> Int -> Int -> (String -> Token) -> Read
+verbatim bytes start end after make =
+    case plain start (Bytes.slice start end bytes) of
+        Ok text ->
+            Read (make (lineFeeds text)) after
+
+        Err other ->
+            other
+
+
+lineFeeds : String -> String
+lineFeeds text =
+    if String.contains "\u{000D}" text then
+        text |> String.replace "\u{000D}\n" "\n" |> String.replace "\u{000D}" "\n"
+
+    else
+        text
+
+
+instruction : Bytes -> Int -> Read
+instruction bytes i =
+    case Bytes.indexOf (Bytes.fromString "?>") (i + 2) bytes of
+        Nothing ->
+            Missing
+
+        Just end ->
+            case name bytes (i + 2) of
+                Err other ->
+                    other
+
+                Ok ( target, after ) ->
+                    if target == "xml" then
+                        declaration i (part after end bytes) (end + 2)
+
+                    else if String.toLower target == "xml" then
+                        Wrong i "no instruction is called `xml`"
+
+                    else if after /= end && not (isSpace (byteAt after bytes)) then
+                        Wrong after "expected a space or `?>`"
+
+                    else
+                        verbatim bytes (min end (spaces bytes after)) end (end + 2) (Instruction target)
+
+
+{-| ` version="1.0" encoding="UTF-8" standalone="yes"`, the last two of which need not be there.
+-}
+declaration : Int -> String -> Int -> Read
+declaration i text end =
+    let
+        wrong =
+            Wrong i "expected `<?xml version=\"1.0\"?>`, maybe with `encoding` and `standalone`"
+
+        ( version, afterVersion ) =
+            setting "version" text
+
+        ( encoding, afterEncoding ) =
+            setting "encoding" afterVersion
+
+        ( standalone, rest ) =
+            setting "standalone" afterEncoding
+
+        isVersion =
+            case version of
+                Just number ->
+                    String.startsWith "1." number && String.length number > 2 && String.all Char.isDigit (String.dropLeft 2 number)
+
+                Nothing ->
+                    False
+
+        isName encoded =
+            case String.uncons encoded of
+                Just ( c, others ) ->
+                    Char.isAlpha c && String.all (\one -> Char.isAlphaNum one || one == '.' || one == '_' || one == '-') others
+
+                Nothing ->
+                    False
+    in
+    if isVersion && Maybe.withDefault True (Maybe.map isName encoding) && List.member standalone [ Nothing, Just "yes", Just "no" ] && String.trim rest == "" then
+        Read (Declaration encoding) end
+
+    else
+        wrong
+
+
+{-| The value a text begins with, after a space, if it has that name, and what comes after.
+-}
+setting : String -> String -> ( Maybe String, String )
+setting key text =
+    let
+        trimmed =
+            String.trimLeft text
+
+        value =
+            String.dropLeft (String.length key) trimmed |> String.trimLeft |> String.dropLeft 1 |> String.trimLeft
+
+        quote =
+            String.left 1 value
+    in
+    if trimmed == text || not (String.startsWith key trimmed) || not (String.startsWith "=" (String.trimLeft (String.dropLeft (String.length key) trimmed))) || quote /= "\"" && quote /= "'" then
+        ( Nothing, text )
+
+    else
+        case String.split quote value of
+            _ :: inner :: _ :: _ ->
+                ( Just inner, String.dropLeft (String.length inner + 2) value )
+
+            _ ->
+                ( Nothing, text )
+
+
+{-| It is only gone over, to its end.
+-}
+doctype : Bytes -> Int -> Read
+doctype bytes i =
+    let
+        start =
+            spaces bytes (i + 9)
+    in
+    if start == i + 9 then
+        unexpected bytes start "expected a space" |> read
+
+    else
+        name bytes start |> Result.andThen (\( _, end ) -> doctypeFrom bytes end False) |> read
+
+
+doctypeFrom : Bytes -> Int -> Bool -> Step Token
+doctypeFrom bytes at isInside =
+    case Bytes.indexOfAny inDoctype at bytes of
+        Nothing ->
+            Err Missing
+
+        Just i ->
+            case byteAt i bytes of
+                91 ->
+                    doctypeFrom bytes (i + 1) True
+
+                93 ->
+                    expect bytes (spaces bytes (i + 1)) 62 ">" |> Result.map (\end -> ( Doctype, end ))
+
+                62 ->
+                    if isInside then
+                        doctypeFrom bytes (i + 1) True
+
+                    else
+                        Ok ( Doctype, i + 1 )
+
+                60 ->
+                    if startsWith "<!--" bytes i then
+                        over bytes (special bytes i) isInside
+
+                    else if byteAt (i + 1) bytes == 63 then
+                        over bytes (instruction bytes i) isInside
+
+                    else if not isInside then
+                        Err (Wrong i "expected `>`")
+
+                    else if Bytes.width bytes < i + 4 then
+                        Err Missing
+
+                    else if byteAt (i + 1) bytes /= 33 then
+                        Err (Wrong i "expected a declaration")
+
+                    else
+                        doctypeFrom bytes (i + 2) True
+
+                _ ->
+                    quoted bytes i |> Result.andThen (\( _, end ) -> doctypeFrom bytes end isInside)
+
+
+over : Bytes -> Read -> Bool -> Step Token
+over bytes piece isInside =
+    case piece of
+        Read _ end ->
+            doctypeFrom bytes end isInside
+
+        other ->
+            Err other
+
+
+inDoctype : Bytes
+inDoctype =
+    Bytes.fromString "[]<>\"'"

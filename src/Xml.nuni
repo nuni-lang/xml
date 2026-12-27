@@ -1,0 +1,676 @@
+module Xml exposing
+    ( Node(..), parse, elements, toString
+    , text, attribute, child, children
+    , Error, errorToString
+    )
+
+{-| Reads and writes [XML](https://www.w3.org/TR/xml/), as of feeds, maps and invoices.
+
+    import Xml
+
+    titles : String -> Result Xml.Error (List String)
+    titles feed =
+        Xml.parse feed
+            |> Result.map
+                (\rss ->
+                    Xml.children "channel" rss
+                        |> List.concatMap (Xml.children "item")
+                        |> List.filterMap (Xml.child "title")
+                        |> List.map Xml.text
+                )
+
+What a `DOCTYPE` declares is not read: a text can fetch nothing, and cannot make itself longer than it is.
+
+@docs Node, parse, elements, toString
+
+
+# What is in a node
+
+@docs text, attribute, child, children
+
+
+# Errors
+
+@docs Error, errorToString
+
+-}
+
+import Bytes exposing (Bytes)
+import Stream exposing (Stream)
+import Task
+import Xml.Tokens as Tokens exposing (Read(..), Token)
+
+
+{-| Names are as they are written, such as `dc:creator`, and the attributes `xmlns` are among the others. All spaces and line breaks between elements
+are there, as a `Text`.
+-}
+type Node
+    = Element String (List ( String, String )) (List Node)
+    | Text String
+    | Comment String
+    | Instruction String String
+
+
+{-| Where the text is not XML, and why.
+-}
+type alias Error =
+    { line : Int, column : Int, reason : String }
+
+
+{-| `line 3, column 8: expected </title>`
+-}
+errorToString : Error -> String
+errorToString { line, column, reason } =
+    "line " ++ String.fromInt line ++ ", column " ++ String.fromInt column ++ ": " ++ reason
+
+
+{-| The element that a text is, without what is before and after it. Elements can be 500 deep.
+-}
+parse : String -> Result Error Node
+parse source =
+    let
+        ( found, error ) =
+            finish (add (Bytes.fromString source) (start False (\_ -> True)))
+    in
+    case ( found, error ) of
+        ( _, Just wrong ) ->
+            Err wrong
+
+        ( root :: _, Nothing ) ->
+            Ok root
+
+        ( [], Nothing ) ->
+            Err { line = 1, column = 1, reason = "expected an element" }
+
+
+{-| Each element of a name, wherever it is but in another one, when it has been read. The rest is not kept, so the text can be of any length:
+
+    items : Path -> Stream String Node
+    items path =
+        File.stream path
+            |> Stream.mapError File.errorToString
+            |> Xml.elements "item" Xml.errorToString
+
+If you do not trust who sent the text, limit it with `Stream.limit`, as one element can be all of it. It has to be UTF-8.
+
+-}
+elements : String -> (Error -> x) -> Stream x Bytes -> Stream x Node
+elements name toError stream =
+    let
+        result ( found, error ) =
+            case error of
+                Just wrong ->
+                    [ Ok found, Err wrong ]
+
+                Nothing ->
+                    [ Ok found ]
+    in
+    stream
+        |> Stream.scan
+            (\bytes reading ->
+                let
+                    next =
+                        add bytes reading
+                in
+                ( { next | found = [] }, result ( next.found, next.error ) )
+            )
+            (finish >> result)
+            (start True ((==) name))
+        |> Stream.concatMap
+            (\some ->
+                case some of
+                    Ok nodes ->
+                        Stream.fromList nodes
+
+                    Err error ->
+                        Stream.fromTask (Task.fail (toError error))
+            )
+
+
+
+-- READING
+
+
+{-| `rest` are the bytes that have not been read, from a place in the text. `outside` are the names of the elements it is in, the innermost first,
+and `open` those from one that is wanted on, with what is in them so far.
+-}
+type alias Reading =
+    { rest : Bytes
+    , tried : Int
+    , line : Int
+    , column : Int
+    , isWanted : String -> Bool
+    , isUtf8 : Bool
+    , phase : Phase
+    , outside : List String
+    , open : List Open
+    , found : List Node
+    , error : Maybe Error
+    }
+
+
+type Phase
+    = AtStart
+    | BeforeRoot Bool -- Whether there was a DOCTYPE.
+    | InRoot
+    | AfterRoot
+
+
+type alias Open =
+    { name : String, attributes : List ( String, String ), inner : List Node }
+
+
+start : Bool -> (String -> Bool) -> Reading
+start isUtf8 isWanted =
+    { rest = Bytes.empty
+    , tried = 0
+    , line = 1
+    , column = 1
+    , isWanted
+    , isUtf8
+    , phase = AtStart
+    , outside = []
+    , open = []
+    , found = []
+    , error = Nothing
+    }
+
+
+deepest : Int
+deepest =
+    500
+
+
+add : Bytes -> Reading -> Reading
+add bytes reading =
+    let
+        all =
+            if Bytes.width reading.rest == 0 then
+                bytes
+
+            else
+                Bytes.append reading.rest bytes
+    in
+    -- A piece that is not whole yet is read again from its start. A long one waits until there is twice as much.
+    if reading.error /= Nothing || reading.tried > 1000000 && Bytes.width all < 2 * reading.tried then
+        { reading | rest = all }
+
+    else
+        tokens False all 0 reading
+
+
+finish : Reading -> ( List Node, Maybe Error )
+finish reading =
+    let
+        done =
+            if reading.error == Nothing then
+                tokens True reading.rest 0 reading
+
+            else
+                reading
+
+        missing reason =
+            ( done.found, Just (errorAt (Bytes.width done.rest) reason done) )
+    in
+    if done.error /= Nothing then
+        ( done.found, done.error )
+
+    else if done.phase == InRoot then
+        case ( List.head done.open, List.head done.outside ) of
+            ( Just { name }, _ ) ->
+                missing ("the text ends before `</" ++ name ++ ">`")
+
+            ( _, Just name ) ->
+                missing ("the text ends before `</" ++ name ++ ">`")
+
+            _ ->
+                missing "the text ends too early"
+
+    else if done.phase /= AfterRoot then
+        missing "expected an element"
+
+    else
+        ( done.found, Nothing )
+
+
+tokens : Bool -> Bytes -> Int -> Reading -> Reading
+tokens isLast bytes i reading =
+    if i >= Bytes.width bytes then
+        kept i bytes reading
+
+    else
+        case Tokens.next isLast bytes i of
+            Read token end ->
+                let
+                    next =
+                        take i bytes token reading
+                in
+                if next.error == Nothing then
+                    tokens isLast bytes end next
+
+                else
+                    next
+
+            Missing ->
+                if isLast then
+                    failed i "this is not finished" bytes reading
+
+                else
+                    kept i bytes reading
+
+            Wrong at reason ->
+                failed at reason bytes reading
+
+
+{-| With the bytes from `i` on for later.
+-}
+kept : Int -> Bytes -> Reading -> Reading
+kept i bytes reading =
+    let
+        ( line, column ) =
+            placeAt i bytes reading
+
+        rest =
+            Bytes.slice i (Bytes.width bytes) bytes
+    in
+    { reading | rest, tried = Bytes.width rest, line, column }
+
+
+failed : Int -> String -> Bytes -> Reading -> Reading
+failed i reason bytes reading =
+    { reading | error = Just (errorAt i reason { reading | rest = bytes }) }
+
+
+errorAt : Int -> String -> Reading -> Error
+errorAt i reason reading =
+    let
+        ( line, column ) =
+            placeAt i reading.rest reading
+    in
+    { line, column, reason }
+
+
+placeAt : Int -> Bytes -> Reading -> ( Int, Int )
+placeAt i bytes { line, column } =
+    let
+        ( breaks, begin ) =
+            lineBreaks bytes i 0 0
+
+        width =
+            String.length (Bytes.toStringLossy (Bytes.slice begin i bytes))
+    in
+    if breaks == 0 then
+        ( line, column + width )
+
+    else
+        ( line + breaks, 1 + width )
+
+
+lineBreaks : Bytes -> Int -> Int -> Int -> ( Int, Int )
+lineBreaks bytes end count from =
+    case Bytes.indexOf lineFeed from bytes of
+        Just at ->
+            if at < end then
+                lineBreaks bytes end (count + 1) (at + 1)
+
+            else
+                ( count, from )
+
+        Nothing ->
+            ( count, from )
+
+
+lineFeed : Bytes
+lineFeed =
+    Bytes.fromString "\n"
+
+
+{-| It says what is wrong itself: who called it would have to keep `reading` for that, and then each change would copy it.
+-}
+take : Int -> Bytes -> Token -> Reading -> Reading
+take i bytes token reading =
+    case token of
+        Tokens.Start name attributes isEmpty ->
+            if reading.phase == AfterRoot then
+                failed i "there is only one element that all others are in" bytes reading
+
+            else if List.length reading.open + List.length reading.outside >= deepest then
+                failed i ("elements more than " ++ String.fromInt deepest ++ " deep") bytes reading
+
+            else if not (List.isEmpty reading.open) || reading.isWanted name then
+                let
+                    inside =
+                        { reading | phase = InRoot, open = { name, attributes, inner = [] } :: reading.open }
+                in
+                if isEmpty then
+                    close i bytes name inside
+
+                else
+                    inside
+
+            else
+                let
+                    inside =
+                        { reading | phase = InRoot, outside = name :: reading.outside }
+                in
+                if isEmpty then
+                    close i bytes name inside
+
+                else
+                    inside
+
+        Tokens.End name ->
+            close i bytes name reading
+
+        Tokens.Words words isWrittenSo ->
+            if reading.phase == InRoot then
+                (put (Text words) reading)
+
+            else if isWrittenSo && String.all isSpace (withoutMark reading.phase words) then
+                { reading
+                    | phase =
+                        if words == "\u{FEFF}" then
+                            reading.phase
+
+                        else
+                            started reading.phase
+                }
+
+            else
+                failed i "a text outside of the element" bytes reading
+
+        Tokens.Comment words ->
+            (put (Comment words) { reading | phase = started reading.phase })
+
+        Tokens.Instruction target words ->
+            (put (Instruction target words) { reading | phase = started reading.phase })
+
+        Tokens.Declaration encoding ->
+            if reading.phase /= AtStart then
+                failed i "`<?xml …?>` is only at the start" bytes reading
+
+            else if reading.isUtf8 && not (List.member (String.toLower (Maybe.withDefault "utf-8" encoding)) [ "utf-8", "utf8", "us-ascii", "ascii" ]) then
+                failed i ("the encoding " ++ Maybe.withDefault "" encoding ++ ", but only UTF-8 is read") bytes reading
+
+            else
+                { reading | phase = BeforeRoot False }
+
+        Tokens.Doctype ->
+            if reading.phase == AtStart || reading.phase == BeforeRoot False then
+                { reading | phase = BeforeRoot True }
+
+            else
+                failed i "a DOCTYPE is only before the element, and once" bytes reading
+
+
+isSpace : Char -> Bool
+isSpace c =
+    c == ' ' || c == '\n' || c == '\t' || c == '\u{000D}'
+
+
+{-| Some programs write one before a text.
+-}
+withoutMark : Phase -> String -> String
+withoutMark phase words =
+    if phase == AtStart && String.startsWith "\u{FEFF}" words then
+        String.dropLeft 1 words
+
+    else
+        words
+
+
+started : Phase -> Phase
+started phase =
+    if phase == AtStart then
+        BeforeRoot False
+
+    else
+        phase
+
+
+close : Int -> Bytes -> String -> Reading -> Reading
+close i bytes name reading =
+    case ( List.head reading.open, List.head reading.outside ) of
+        ( Just last, _ ) ->
+            if last.name /= name then
+                failed i (unlike last.name name) bytes reading
+
+            else if List.length reading.open == 1 then
+                { reading | open = [], phase = after reading.outside, found = List.push (Element name last.attributes last.inner) reading.found }
+
+            else
+                { reading | open = closeFirst reading.open }
+
+        ( Nothing, Just last ) ->
+            if last /= name then
+                failed i (unlike last name) bytes reading
+
+            else
+                { reading | outside = List.drop 1 reading.outside, phase = after (List.drop 1 reading.outside) }
+
+        ( Nothing, Nothing ) ->
+            failed i ("`" ++ name ++ "` ends, but did not begin") bytes reading
+
+
+{-| The first becomes a node in the second.
+-}
+closeFirst : List Open -> List Open
+closeFirst open =
+    case open of
+        { name, attributes, inner } :: others ->
+            within (Element name attributes inner) others
+
+        [] ->
+            []
+
+
+unlike : String -> String -> String
+unlike last name =
+    "expected `</" ++ last ++ ">`, but this ends `" ++ name ++ "`"
+
+
+after : List String -> Phase
+after outside =
+    if List.isEmpty outside then
+        AfterRoot
+
+    else
+        InRoot
+
+
+{-| In the innermost element, if that is kept.
+-}
+put : Node -> Reading -> Reading
+put node reading =
+    { reading | open = within node reading.open }
+
+
+within : Node -> List Open -> List Open
+within node open =
+    case open of
+        innermost :: others ->
+            { innermost | inner = withNode node innermost.inner } :: others
+
+        [] ->
+            []
+
+
+{-| Texts that come together are one.
+-}
+withNode : Node -> List Node -> List Node
+withNode node before =
+    case node of
+        Text "" ->
+            before
+
+        Text words ->
+            if not (endsInText before) then
+                List.push node before
+
+            else
+                List.update (List.length before - 1)
+                    (\last ->
+                        case last of
+                            Text earlier ->
+                                Text (earlier ++ words)
+
+                            _ ->
+                                last
+                    )
+                    before
+
+        _ ->
+            List.push node before
+
+
+endsInText : List Node -> Bool
+endsInText before =
+    case List.last before of
+        Just (Text _) ->
+            True
+
+        _ ->
+            False
+
+
+
+-- IN A NODE
+
+
+{-| All text in it, with its spaces and line breaks.
+-}
+text : Node -> String
+text node =
+    textAfter node ""
+
+
+textAfter : Node -> String -> String
+textAfter node before =
+    case node of
+        Text words ->
+            before ++ words
+
+        Element _ _ inner ->
+            List.foldl textAfter before inner
+
+        _ ->
+            before
+
+
+{-| -}
+attribute : String -> Node -> Maybe String
+attribute name node =
+    case node of
+        Element _ attributes _ ->
+            attributes |> List.find (\( key, _ ) -> key == name) |> Maybe.map Tuple.second
+
+        _ ->
+            Nothing
+
+
+{-| The elements of a name directly in it.
+-}
+children : String -> Node -> List Node
+children name node =
+    case node of
+        Element _ _ inner ->
+            List.filter (isNamed name) inner
+
+        _ ->
+            []
+
+
+{-| The first of them.
+-}
+child : String -> Node -> Maybe Node
+child name node =
+    case node of
+        Element _ _ inner ->
+            List.find (isNamed name) inner
+
+        _ ->
+            Nothing
+
+
+isNamed : String -> Node -> Bool
+isNamed name node =
+    case node of
+        Element own _ _ ->
+            own == name
+
+        _ ->
+            False
+
+
+
+-- WRITING
+
+
+{-| The text of a node. For a file put `<?xml version="1.0"?>` before it, if whoever reads it asks for that; it is UTF-8 without. A character XML does not
+have, such as `\u{0000}`, becomes `�`. The names have to be right: they are not looked at.
+-}
+toString : Node -> String
+toString node =
+    write node ""
+
+
+write : Node -> String -> String
+write node before =
+    case node of
+        Text words ->
+            before ++ escape words
+
+        Comment words ->
+            before ++ "<!--" ++ String.replace "--" "- -" (String.replace "--" "- -" (allowed words)) ++ (if String.endsWith "-" words then " -->" else "-->")
+
+        Instruction target words ->
+            before ++ "<?" ++ target ++ (if words == "" then "" else " " ++ String.replace "?>" "? >" (allowed words)) ++ "?>"
+
+        Element name attributes inner ->
+            let
+                opened =
+                    List.foldl (\( key, value ) all -> all ++ " " ++ key ++ "=\"" ++ escapeValue value ++ "\"") (before ++ "<" ++ name) attributes
+            in
+            if List.isEmpty inner then
+                opened ++ "/>"
+
+            else
+                List.foldl write (opened ++ ">") inner ++ "</" ++ name ++ ">"
+
+
+escape : String -> String
+escape words =
+    allowed words
+        |> String.replace "&" "&amp;"
+        |> String.replace "<" "&lt;"
+        |> String.replace ">" "&gt;"
+        |> String.replace "\u{000D}" "&#13;"
+
+
+escapeValue : String -> String
+escapeValue words =
+    escape words
+        |> String.replace "\"" "&quot;"
+        |> String.replace "\n" "&#10;"
+        |> String.replace "\t" "&#9;"
+
+
+allowed : String -> String
+allowed words =
+    let
+        isAllowed c =
+            c >= ' ' && c /= '\u{FFFE}' && c /= '\u{FFFF}' || c == '\n' || c == '\t' || c == '\u{000D}'
+    in
+    if String.all isAllowed words then
+        words
+
+    else
+        String.map
+            (\c ->
+                if isAllowed c then
+                    c
+
+                else
+                    '\u{FFFD}'
+            )
+            words

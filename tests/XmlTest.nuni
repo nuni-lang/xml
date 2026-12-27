@@ -1,0 +1,142 @@
+module XmlTest exposing (reading, streams, writing, wrong)
+
+import Bytes
+import Expect
+import Stream
+import Task
+import Test exposing (Test, describe, task, test)
+import Xml exposing (Node(..))
+
+
+feed : String
+feed =
+    """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rss [ <!ENTITY a "<b>]>"> <!-- ' --> <?x " ?> ]>
+<rss xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>All &amp; more</title>
+    <item id="1"><title>Zoë &#x1F600;</title><dc:creator>A</dc:creator></item>
+    <item id='2'><title><![CDATA[<b> & </b>]]> x</title><item id="3"/></item>
+  </channel>
+</rss>
+<!-- end -->
+"""
+
+
+reading : Test
+reading =
+    let
+        is name text expected =
+            test name <| \_ -> Xml.parse text |> Expect.equal (Ok expected)
+    in
+    describe "reading"
+        [ is "an element" "<a/>" (Element "a" [] [])
+        , is "with all around it" "\u{FEFF}<?xml version='1.0'?>\n<!-- x --><?y z?><a></a >\n<!-- x -->" (Element "a" [] [])
+        , is "attributes" "<a b = \"1\"\n c='\"&lt;'/>" (Element "a" [ ( "b", "1" ), ( "c", "\"<" ) ] [])
+        , is "spaces in them" "<a b='x\ty\u{000D}\nz&#10;'/>" (Element "a" [ ( "b", "x y z\n" ) ] [])
+        , is "texts that come together" "<a>1&lt;<![CDATA[&<]]>2&#65;</a>" (Element "a" [] [ Text "1<&<2A" ])
+        , is "line breaks" "<a>1\u{000D}\n2\u{000D}3&#13;</a>" (Element "a" [] [ Text "1\n2\n3\u{000D}" ])
+        , is "all in their order" "<a>1<b/>2<!--c--><?d e ?>\n</a>" (Element "a" [] [ Text "1", Element "b" [] [], Text "2", Comment "c", Instruction "d" "e ", Text "\n" ])
+        , is "names" "<é:x-1._ ñ='1'/>" (Element "é:x-1._" [ ( "ñ", "1" ) ] [])
+        , is "`>` in a text" "<a>]] > ]></a>" (Element "a" [] [ Text "]] > ]>" ])
+        , test "what is in it" <|
+            \_ ->
+                Xml.parse feed
+                    |> Result.map
+                        (\rss ->
+                            Xml.children "channel" rss
+                                |> List.concatMap (Xml.children "item")
+                                |> List.map (\item -> ( Xml.attribute "id" item, Xml.child "title" item |> Maybe.map Xml.text ))
+                        )
+                    |> Expect.equal (Ok [ ( Just "1", Just "Zoë 😀" ), ( Just "2", Just "<b> & </b> x" ) ])
+        , test "many in one" <|
+            \_ -> Xml.parse ("<a>" ++ String.repeat 50000 "<b>x</b>" ++ "</a>") |> Result.map (Xml.children "b" >> List.length) |> Expect.equal (Ok 50000)
+        ]
+
+
+wrong : Test
+wrong =
+    let
+        is text expected =
+            test text <| \_ -> Xml.parse text |> Result.mapError Xml.errorToString |> Expect.equal (Err expected)
+    in
+    describe "what is wrong"
+        [ is "" "line 1, column 1: expected an element"
+        , is "x" "line 1, column 1: a text outside of the element"
+        , is "<a/>&#32;" "line 1, column 5: a text outside of the element"
+        , is "<a/><b/>" "line 1, column 5: there is only one element that all others are in"
+        , is "<a>\n <b></a>" "line 2, column 5: expected `</b>`, but this ends `a`"
+        , is "<a>\né" "line 2, column 2: the text ends before `</a>`"
+        , is "<a b='1' b='2'/>" "line 1, column 10: the attribute `b` is there twice"
+        , is "<a b='1'c='2'/>" "line 1, column 9: expected a space, `/>` or `>`"
+        , is "<a b='<'/>" "line 1, column 7: `<` in a value; it is written `&lt;`"
+        , is "<a>&b;</a>" "line 1, column 4: the entity `b` is not known; those that a DOCTYPE declares are not read"
+        , is "<a>x & y</a>" "line 1, column 6: `&` alone; it is written `&amp;`"
+        , is "<a>&#0;</a>" "line 1, column 4: `&#0;` is no character that XML has"
+        , is "<a>\u{0001}</a>" "line 1, column 4: a control character, which XML does not have"
+        , is "<a>]]></a>" "line 1, column 4: `]]>` in a text; its `>` is written `&gt;`"
+        , is "<a><!-- -- --></a>" "line 1, column 9: `--` in a comment"
+        , is " <?xml version='1.0'?><a/>" "line 1, column 2: `<?xml …?>` is only at the start"
+        , is "<1/>" "line 1, column 2: expected a name"
+        , is "</a>" "line 1, column 1: `a` ends, but did not begin"
+        , test "too deep" <|
+            \_ -> Xml.parse (String.repeat 100000 "<a>") |> Result.mapError Xml.errorToString |> Expect.equal (Err "line 1, column 1501: elements more than 500 deep")
+        ]
+
+
+{-| The same wherever the bytes are cut.
+-}
+streams : Test
+streams =
+    let
+        pieces n text =
+            let
+                bytes =
+                    Bytes.fromString text
+            in
+            List.range 0 (Bytes.width bytes // n) |> List.map (\i -> Bytes.slice (i * n) ((i + 1) * n) bytes) |> Stream.fromList
+
+        ids name text n =
+            pieces n text |> Xml.elements name Xml.errorToString |> Stream.toList |> Task.map (List.filterMap (Xml.attribute "id"))
+    in
+    describe "streams"
+        [ task "each element of a name" <|
+            (List.map (ids "item" feed) [ 1, 2, 3, 5, 7, 1000 ] |> Task.sequence |> Task.map (Expect.equal (List.repeat 6 [ "1", "2" ])))
+        , task "the whole" <|
+            (pieces 1 feed
+                |> Xml.elements "rss" Xml.errorToString
+                |> Stream.toList
+                |> Task.map (List.map Ok >> Expect.equal [ Xml.parse feed |> Result.mapError Xml.errorToString ])
+            )
+        , task "those before what is wrong" <|
+            (pieces 4 "<a><b id='1'/>\n<b id='2'></b>\n<c></a>"
+                |> Xml.elements "b" Xml.errorToString
+                |> Stream.map (Xml.attribute "id")
+                |> Stream.onError (\why -> Stream.fromList [ Just why ])
+                |> Stream.toList
+                |> Task.map (Expect.equal [ Just "1", Just "2", Just "line 3, column 4: expected `</c>`, but this ends `a`" ])
+            )
+        , task "one that ends early" <|
+            (ids "b" "<a><b id='1'/>" 100 |> Task.attempt |> Task.map (Expect.equal (Err "line 1, column 15: the text ends before `</a>`")))
+        , task "another encoding" <|
+            (ids "b" "<?xml version='1.0' encoding='latin1'?><a/>" 100
+                |> Task.attempt
+                |> Task.map (Expect.equal (Err "line 1, column 1: the encoding latin1, but only UTF-8 is read"))
+            )
+        ]
+
+
+writing : Test
+writing =
+    let
+        same text =
+            test text <| \_ -> Xml.parse text |> Result.map Xml.toString |> Expect.equal (Ok text)
+    in
+    describe "writing"
+        [ same "<a b=\"&quot;&lt;&amp;&#10;&#9;\">x &amp; y &lt; z &gt;&#13;<b/><!-- c --><?d e?><?f?></a>"
+        , test "what XML cannot have" <|
+            \_ ->
+                Element "a" [] [ Text "\u{0000}", Comment "a---b-", Instruction "x" "?>" ]
+                    |> Xml.toString
+                    |> Expect.equal "<a>�<!--a- - -b- --><?x ? >?></a>"
+        ]
