@@ -79,6 +79,11 @@ wrong =
         , is " <?xml version='1.0'?><a/>" "line 1, column 2: `<?xml …?>` is only at the start"
         , is "<1/>" "line 1, column 2: expected a name"
         , is "</a>" "line 1, column 1: `a` ends, but did not begin"
+        , is "<a>\u{000D}\u{000D}\n é</b>" "line 3, column 3: expected `</a>`, but this ends `b`"
+        , is "<a/>\n\n x" "line 3, column 2: a text outside of the element"
+        , is "<a>\u{FFFD}\u{FFFF}</a>" "line 1, column 5: a character that XML does not have"
+        , is "<?xml version='1.0'\u{00A0}?><a/>" "line 1, column 1: expected `<?xml version=\"1.0\"?>`, maybe with `encoding` and `standalone`"
+        , is ("<a" ++ String.concat (List.map (\i -> " a" ++ String.fromInt i ++ "=''") (List.range 1 20)) ++ " a3=''/>") "line 1, column 141: the attribute `a3` is there twice"
         , test "too deep" <|
             \_ -> Xml.parse (String.repeat 100000 "<a>") |> Result.mapError Xml.errorToString |> Expect.equal (Err "line 1, column 1501: elements more than 500 deep")
         ]
@@ -118,6 +123,29 @@ streams =
             )
         , task "one that ends early" <|
             (ids "b" "<a><b id='1'/>" 100 |> Task.attempt |> Task.map (Expect.equal (Err "line 1, column 15: the text ends before `</a>`")))
+        , task "many pieces of what has no end yet, each of which could be it" <|
+            (let
+                long =
+                    "<r><a b='" ++ String.repeat 150 "> " ++ "'/></r>"
+
+                bytes =
+                    Bytes.fromString long
+             in
+             List.range 0 (Bytes.width bytes - 1)
+                |> List.map (\i -> Bytes.slice i (i + 1) bytes)
+                |> Stream.fromList
+                |> Xml.elements "a" identity
+                |> Stream.toList
+                |> Task.map (\found -> Expect.equal (Xml.parse long |> Result.map (Xml.children "a")) (Ok found))
+                |> Task.mapError Xml.errorToString
+            )
+        , task "a name that is not UTF-8" <|
+            (Stream.fromList [ Bytes.fromList [ 60, 97, 32, 255, 61, 39, 39, 47, 62 ] ]
+                |> Xml.elements "a" Xml.errorToString
+                |> Stream.toList
+                |> Task.attempt
+                |> Task.map (Expect.equal (Err "line 1, column 4: a name that is not UTF-8"))
+            )
         , task "another encoding" <|
             (ids "b" "<?xml version='1.0' encoding='latin1'?><a/>" 100
                 |> Task.attempt

@@ -132,11 +132,13 @@ elements name toError stream =
 
 
 {-| `rest` are the bytes that have not been read, from a place in the text. `outside` are the names of the elements it is in, the innermost first,
-and `open` those from one that is wanted on, with what is in them so far.
+and `open` those from one that is wanted on, with what is in them so far. `tries` is how often the start of `rest` was read and had no end yet, the last time with
+`tried` bytes.
 -}
 type alias Reading =
     { rest : Bytes
     , tried : Int
+    , tries : Int
     , line : Int
     , column : Int
     , isWanted : String -> Bool
@@ -164,6 +166,7 @@ start : Bool -> (String -> Bool) -> Reading
 start isUtf8 isWanted =
     { rest = Bytes.empty
     , tried = 0
+    , tries = 0
     , line = 1
     , column = 1
     , isWanted
@@ -191,12 +194,20 @@ add bytes reading =
             else
                 Bytes.append reading.rest bytes
     in
-    -- A piece that is not whole yet is read again from its start. A long one waits until there is twice as much.
-    if reading.error /= Nothing || reading.tried > 1000000 && Bytes.width all < 2 * reading.tried then
+    -- What is not whole yet is read again from its start. That takes long if it comes in many pieces, so only one that can have its end is a reason, and after
+    -- some of those there has to be twice as much.
+    if reading.error /= Nothing || reading.tries > 0 && Bytes.indexOfAny ending 0 bytes == Nothing || reading.tries > 16 && Bytes.width all < 2 * reading.tried then
         { reading | rest = all }
 
     else
         tokens False all 0 reading
+
+
+{-| A text ends before the first, and all others with the second.
+-}
+ending : Bytes
+ending =
+    Bytes.fromString "<>"
 
 
 finish : Reading -> ( List Node, Maybe Error )
@@ -273,7 +284,21 @@ kept i bytes reading =
         rest =
             Bytes.slice i (Bytes.width bytes) bytes
     in
-    { reading | rest, tried = Bytes.width rest, line, column }
+    { reading
+        | rest
+        , tried = Bytes.width rest
+        , tries =
+            if Bytes.width rest == 0 then
+                0
+
+            else if i > 0 then
+                1
+
+            else
+                reading.tries + 1
+        , line
+        , column
+    }
 
 
 failed : Int -> String -> Bytes -> Reading -> Reading
@@ -308,10 +333,10 @@ placeAt i bytes { line, column } =
 
 lineBreaks : Bytes -> Int -> Int -> Int -> ( Int, Int )
 lineBreaks bytes end count from =
-    case Bytes.indexOf lineFeed from bytes of
+    case Bytes.indexOfAny breaking from bytes of
         Just at ->
             if at < end then
-                lineBreaks bytes end (count + 1) (at + 1)
+                lineBreaks bytes end (count + 1) (if Bytes.slice at (at + 2) bytes == windows then at + 2 else at + 1)
 
             else
                 ( count, from )
@@ -320,9 +345,16 @@ lineBreaks bytes end count from =
             ( count, from )
 
 
-lineFeed : Bytes
-lineFeed =
-    Bytes.fromString "\n"
+{-| A line ends with one of these, or with both, which are one end then.
+-}
+breaking : Bytes
+breaking =
+    Bytes.fromString "\n\u{000D}"
+
+
+windows : Bytes
+windows =
+    Bytes.fromString "\u{000D}\n"
 
 
 {-| It says what is wrong itself: who called it would have to keep `reading` for that, and then each change would copy it.
@@ -377,7 +409,7 @@ take i bytes token reading =
                 }
 
             else
-                failed i "a text outside of the element" bytes reading
+                failed (Bytes.indexOfNone spaces i bytes |> Maybe.withDefault i) "a text outside of the element" bytes reading
 
         Tokens.Comment words ->
             (put (Comment words) { reading | phase = started reading.phase })
@@ -401,6 +433,11 @@ take i bytes token reading =
 
             else
                 failed i "a DOCTYPE is only before the element, and once" bytes reading
+
+
+spaces : Bytes
+spaces =
+    Bytes.fromString " \n\t\u{000D}"
 
 
 isSpace : Char -> Bool

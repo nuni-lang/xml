@@ -4,7 +4,7 @@ module Xml.Tokens exposing (Read(..), Token(..), next)
 -}
 
 import Bytes exposing (Bytes)
-import Set
+import Set exposing (Set)
 
 
 type Token
@@ -142,15 +142,16 @@ name bytes i =
     else if byteAt end bytes >= 128 then
         case Bytes.indexOfAny nameEnds end bytes of
             Just last ->
-                let
-                    found =
-                        part i last bytes
-                in
-                if startsName found && String.all isNameChar found then
-                    Ok ( found, last )
+                case Bytes.toString (Bytes.slice i last bytes) of
+                    Nothing ->
+                        Err (Wrong i "a name that is not UTF-8")
 
-                else
-                    Err (Wrong i "expected a name")
+                    Just found ->
+                        if startsName found && String.all isNameChar found then
+                            Ok ( found, last )
+
+                        else
+                            Err (Wrong i "expected a name")
 
             Nothing ->
                 Err Missing
@@ -245,11 +246,30 @@ attributes bytes at tag before =
 -}
 started : String -> List ( String, String ) -> Bool -> Int -> Step Token
 started tag all isEmpty end =
-    if List.length all > 16 && Set.size (Set.fromList (List.map Tuple.first all)) /= List.length all then
-        Err (Wrong (end - 1) "an attribute is there twice")
+    if List.length all <= 16 then
+        Ok ( Start tag all isEmpty, end )
 
     else
-        Ok ( Start tag all isEmpty, end )
+        case twice (List.map Tuple.first all) Set.empty of
+            Just key ->
+                Err (Wrong (end - 1) ("the attribute `" ++ key ++ "` is there twice"))
+
+            Nothing ->
+                Ok ( Start tag all isEmpty, end )
+
+
+twice : List String -> Set String -> Maybe String
+twice names before =
+    case names of
+        [] ->
+            Nothing
+
+        key :: others ->
+            if Set.member key before then
+                Just key
+
+            else
+                twice others (Set.insert key before)
 
 
 {-| What is in quotes, as it is.
@@ -378,7 +398,7 @@ plain start text =
             Err (Wrong (start + at) "a control character, which XML does not have")
 
         Nothing ->
-            case Bytes.indexOf noncharacters 0 text |> Maybe.andThen (\at -> if byteAt (at + 2) text >= 190 then Just at else Nothing) of
+            case noncharacter 0 text of
                 Just at ->
                     Err (Wrong (start + at) "a character that XML does not have")
 
@@ -396,7 +416,23 @@ forbidden =
     Bytes.fromList (List.filter (\byte -> not (isSpace byte)) (List.range 0 31))
 
 
-{-| How U+FFFE and U+FFFF begin.
+{-| Where the first U+FFFE or U+FFFF is. Others begin with the same two bytes.
+-}
+noncharacter : Int -> Bytes -> Maybe Int
+noncharacter i text =
+    case Bytes.indexOf noncharacters i text of
+        Nothing ->
+            Nothing
+
+        Just at ->
+            if byteAt (at + 2) text >= 190 then
+                Just at
+
+            else
+                noncharacter (at + 2) text
+
+
+{-| How they begin.
 -}
 noncharacters : Bytes
 noncharacters =
@@ -618,11 +654,18 @@ declaration i text end =
                 Nothing ->
                     False
     in
-    if isVersion && Maybe.withDefault True (Maybe.map isName encoding) && List.member standalone [ Nothing, Just "yes", Just "no" ] && String.trim rest == "" then
+    if String.all isPlain text && isVersion && Maybe.withDefault True (Maybe.map isName encoding) && List.member standalone [ Nothing, Just "yes", Just "no" ] && String.trim rest == "" then
         Read (Declaration encoding) end
 
     else
         wrong
+
+
+{-| What can be in a declaration. Other spaces than these four are none for XML.
+-}
+isPlain : Char -> Bool
+isPlain c =
+    c >= ' ' && c <= '~' || c == '\n' || c == '\t' || c == '\u{000D}'
 
 
 {-| The value a text begins with, after a space, if it has that name, and what comes after.
