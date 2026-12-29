@@ -228,10 +228,7 @@ finish reading =
 
     else if done.phase == InRoot then
         case ( List.head done.open, List.head done.outside ) of
-            ( Just { name }, _ ) ->
-                missing ("the text ends before `</" ++ name ++ ">`")
-
-            ( _, Just name ) ->
+            ( Just { name }, _ ) | ( _, Just name ) ->
                 missing ("the text ends before `</" ++ name ++ ">`")
 
             _ ->
@@ -449,11 +446,12 @@ isSpace c =
 -}
 withoutMark : Phase -> String -> String
 withoutMark phase words =
-    if phase == AtStart && String.startsWith "\u{FEFF}" words then
-        String.dropLeft 1 words
+    case words of
+        "\u{FEFF}" ++ rest if phase == AtStart ->
+            rest
 
-    else
-        words
+        _ ->
+            words
 
 
 started : Phase -> Phase

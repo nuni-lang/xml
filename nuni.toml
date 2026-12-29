@@ -1,4 +1,4 @@
 [project]
 name = "nuni/xml"
-nuni = "0.1.0-alpha.2"
+nuni = "0.1.0-alpha.4"
 exposed = ["Xml"]

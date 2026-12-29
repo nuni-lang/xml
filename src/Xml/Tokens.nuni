@@ -487,11 +487,12 @@ codeOf : String -> Maybe Char
 codeOf word =
     let
         code =
-            if String.startsWith "#x" word then
-                digitsOf 16 (String.dropLeft 2 word)
+            case word of
+                "#x" ++ digits ->
+                    digitsOf 16 digits
 
-            else
-                digitsOf 10 (String.dropLeft 1 word)
+                _ ->
+                    digitsOf 10 (String.dropLeft 1 word)
     in
     if code == 9 || code == 10 || code == 13 || code >= 32 && code < 0xD800 || code >= 0xE000 && code < 0xFFFE || code >= 0x00010000 && code <= 0x0010FFFF then
         Just (Char.fromCode code)
@@ -640,10 +641,10 @@ declaration i text end =
 
         isVersion =
             case version of
-                Just number ->
-                    String.startsWith "1." number && String.length number > 2 && String.all Char.isDigit (String.dropLeft 2 number)
+                Just ("1." ++ minor) ->
+                    minor /= "" && String.all Char.isDigit minor
 
-                Nothing ->
+                _ ->
                     False
 
         isName encoded =
