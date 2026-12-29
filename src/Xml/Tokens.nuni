@@ -627,12 +627,30 @@ startsWith text bytes i =
 
 verbatim : Bytes -> Int -> Int -> Int -> (String -> Token) -> Read
 verbatim bytes start end after make =
-    case plain start (Bytes.slice start end bytes) of
-        Ok text ->
-            Read (make (lineFeeds text)) after
+    let
+        written =
+            Bytes.slice start end bytes
+    in
+    if Bytes.indexOfAny unusualInVerbatim 0 written == Nothing then
+        case Bytes.toString written of
+            Just text ->
+                Read (make text) after
 
-        Err other ->
-            other
+            Nothing ->
+                Wrong start "a text that is not UTF-8"
+
+    else
+        case plain start written of
+            Ok text ->
+                Read (make (lineFeeds text)) after
+
+            Err other ->
+                other
+
+
+unusualInVerbatim : Bytes
+unusualInVerbatim =
+    Bytes.fromList (0xEF :: 13 :: Bytes.toList forbidden)
 
 
 lineFeeds : String -> String
