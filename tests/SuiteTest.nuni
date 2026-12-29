@@ -1,0 +1,142 @@
+module SuiteTest exposing (shared)
+
+import Console
+import Expect exposing (Expectation)
+import File
+import Json
+import Path
+import Bytes exposing (Bytes)
+import Stream exposing (Stream)
+import Task exposing (Task)
+import Test exposing (Test, describe, task)
+import Xml exposing (Node(..))
+
+
+{-| The cases of the W3C, <https://www.w3.org/XML/Test/>, as `xmlconf.py` fetches them, with the tree that expat reads. Nothing is expected where a `DOCTYPE` decides,
+as it is not read here, but there has to be an answer.
+-}
+shared : Test
+shared =
+    describe "the W3C's cases"
+        [ task "each is read as by others" <|
+            withCases <|
+                \all ->
+                    Task.succeed (Expect.equal ( 1869, [] ) ( List.length all, List.filterMap wrong all ))
+        , task "and also when it comes in pieces" <|
+            withCases <|
+                \all ->
+                    do
+                        results <- all |> List.filterMap (\one -> rootOf one |> Maybe.map (inPieces one)) |> Task.sequence
+                        Task.succeed (Expect.equal ( 508, [] ) ( List.length results, List.filterMap identity results ))
+        ]
+
+
+type alias Case =
+    { name : String, text : String, expected : Maybe String }
+
+
+{-| CI fetches them first. Without them nothing is checked, and that is said.
+-}
+withCases : (List Case -> Task String Expectation) -> Task String Expectation
+withCases check =
+    let
+        file =
+            Path.from "tests/xmlconf.json"
+    in
+    do
+        isThere <- File.read file |> Task.attempt
+        case isThere of
+            Err _ ->
+                do
+                    Console.printError "NOT RUN: the W3C's cases. python3 tests/xmlconf.py fetches them."
+                    Task.succeed Expect.pass
+
+            Ok text ->
+                Json.decode text |> Result.mapError Json.errorToString |> Task.fromResult |> Task.andThen check
+
+
+wrong : Case -> Maybe ( String, String )
+wrong { name, text, expected } =
+    let
+        found =
+            case Xml.parse text of
+                Ok root ->
+                    show root |> List.reverse |> String.join "\n"
+
+                Err _ ->
+                    "wrong"
+    in
+    case expected of
+        Just tree ->
+            if found == tree then Nothing else Just ( name, found )
+
+        Nothing ->
+            Nothing
+
+
+rootOf : Case -> Maybe Node
+rootOf { text, expected } =
+    if expected == Nothing || expected == Just "wrong" then
+        Nothing
+
+    else
+        Xml.parse text |> Result.toMaybe
+
+
+{-| Its root as the only element of that name that is not in another, from pieces of a few bytes.
+-}
+inPieces : Case -> Node -> Task x (Maybe String)
+inPieces { name, text } root =
+    let
+        rootName =
+            case root of
+                Element own _ _ ->
+                    own
+
+                _ ->
+                    ""
+
+        size =
+            1 + modBy 13 (String.length text)
+    in
+    pieces size (Bytes.fromString text)
+        |> Xml.elements rootName Xml.errorToString
+        |> Stream.toList
+        |> Task.attempt
+        |> Task.map (\found -> if found == Ok [ root ] then Nothing else Just name)
+
+
+pieces : Int -> Bytes -> Stream x Bytes
+pieces size bytes =
+    List.range 0 (Bytes.width bytes // size) |> List.map (\i -> Bytes.slice (i * size) ((i + 1) * size) bytes) |> Stream.fromList
+
+
+{-| A line for each start, end, text, comment and instruction, the last first.
+-}
+show : Node -> List String
+show node =
+    showAfter node []
+
+
+showAfter : Node -> List String -> List String
+showAfter node lines =
+    case node of
+        Element name attributes inner ->
+            String.join " " ("S" :: quoted name :: List.concatMap (\( key, value ) -> [ quoted key, quoted value ]) attributes)
+                :: lines
+                |> (\open -> List.foldl showAfter open inner)
+                |> (::) ("E " ++ quoted name)
+
+        Text text ->
+            ("T " ++ quoted text) :: lines
+
+        Comment text ->
+            ("C " ++ quoted text) :: lines
+
+        Instruction target text ->
+            ("P " ++ quoted target ++ " " ++ quoted text) :: lines
+
+
+quoted : String -> String
+quoted text =
+    "\"" ++ (text |> String.replace "\\" "\\\\" |> String.replace "\n" "\\n" |> String.replace "\u{000D}" "\\r" |> String.replace "\"" "\\\"") ++ "\""
