@@ -32,16 +32,21 @@ type alias Step a =
 next : Bool -> Bytes -> Int -> Read
 next isLast bytes i =
     if byteAt i bytes /= 60 then
-        case Bytes.indexOf lessThan i bytes of
-            Just end ->
-                words bytes i end
+        case plainUpTo unusualInTexts 60 i bytes of
+            Just ( text, end ) ->
+                Read (Words text True) end
 
             Nothing ->
-                if isLast then
-                    words bytes i (Bytes.width bytes)
+                case Bytes.indexOf lessThan i bytes of
+                    Just end ->
+                        words bytes i end
 
-                else
-                    Missing
+                    Nothing ->
+                        if isLast then
+                            words bytes i (Bytes.width bytes)
+
+                        else
+                            Missing
 
     else
         case byteAt (i + 1) bytes of
@@ -233,13 +238,12 @@ attributes bytes at tag before =
                 do
                     ( key, end ) <- name bytes i
                     after <- expect bytes (spaces bytes end) 61 "="
-                    ( value, last ) <- quoted bytes (spaces bytes after)
-                    decoded <- decode True bytes (spaces bytes after + 1) value
+                    ( value, last ) <- valueAt bytes (spaces bytes after)
                     if List.length before < 16 && List.any (\( other, _ ) -> other == key) before then
                         Err (Wrong i ("the attribute `" ++ key ++ "` is there twice"))
 
                     else
-                        attributes bytes last tag (List.push ( key, decoded ) before)
+                        attributes bytes last tag (List.push ( key, value ) before)
 
 
 {-| Few are compared as they come, and many here.
@@ -272,6 +276,23 @@ twice names before =
                 twice others (Set.insert key before)
 
 
+valueAt : Bytes -> Int -> Step String
+valueAt bytes i =
+    let
+        quote =
+            byteAt i bytes
+    in
+    case plainUpTo unusualInValues quote (i + 1) bytes of
+        Just ( text, end ) if quote == 34 || quote == 39 ->
+            Ok ( text, end + 1 )
+
+        _ ->
+            do
+                ( value, end ) <- quoted bytes i
+                decoded <- decode True bytes (i + 1) value
+                Ok ( decoded, end )
+
+
 {-| What is in quotes, as it is.
 -}
 quoted : Bytes -> Int -> Step Bytes
@@ -294,6 +315,32 @@ quoted bytes i =
 
 
 -- TEXTS
+
+
+{-| The text up to `end`, if there is nothing before it that has to be looked at: most have not. So they are gone over once, and all others with care.
+-}
+plainUpTo : Bytes -> Int -> Int -> Bytes -> Maybe ( String, Int )
+plainUpTo unusual end start bytes =
+    case Bytes.indexOfAny unusual start bytes of
+        Just at if byteAt at bytes == end ->
+            Bytes.toString (Bytes.slice start at bytes) |> Maybe.map (\text -> ( text, at ))
+
+        _ ->
+            Nothing
+
+
+{-| What ends a text, what may be another character, and what XML does not have or only at some places. 0xEF begins U+FFFE and U+FFFF.
+-}
+unusualInTexts : Bytes
+unusualInTexts =
+    Bytes.fromList (60 :: 38 :: 93 :: 0xEF :: 13 :: Bytes.toList forbidden)
+
+
+{-| The same for values, of which only the quote they begin with ends them.
+-}
+unusualInValues : Bytes
+unusualInValues =
+    Bytes.fromList (34 :: 39 :: 60 :: 38 :: 0xEF :: List.range 0 31)
 
 
 words : Bytes -> Int -> Int -> Read
