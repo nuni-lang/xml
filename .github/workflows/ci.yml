@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { path: xml }
-      - run: python3 xml/tests/xmlconf.py
+      # The runner's own expat is too old to say what is expected.
+      - run: docker run --rm -v "$PWD/xml:/xml" python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 python3 /xml/tests/xmlconf.py
       - uses: nuni-lang/nuni/.github/actions/package@master
         with: { name: xml }

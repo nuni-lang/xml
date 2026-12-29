@@ -7,6 +7,8 @@ It is not kept in the repository, as parts of it may only be passed on as the ar
 
 Of its cases there are those for XML 1.0, fifth edition, that are UTF-8. `expected` is the tree that expat reads, "wrong" where it finds a mistake outside of the DOCTYPE,
 and null where the DOCTYPE decides, which this package goes over.
+
+An older expat refuses names that the fifth edition allows, and then most of what is expected here would be wrong. 2.11.0 is known to be right, and CI has it from an image of Python.
 """
 import glob
 import hashlib
@@ -17,10 +19,12 @@ import re
 import tarfile
 import tempfile
 import urllib.request
-from pyexpat import ExpatError, ParserCreate
+from pyexpat import EXPAT_VERSION, ExpatError, ParserCreate
 
 FROM = "https://www.w3.org/XML/Test/xmlts20130923.tar.gz"
 SHA256 = "9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f"
+# Of what is written, so that no other expat decides unseen.
+MADE = "0ef0423ec8cc671e44e76339f2efbb0367c6cdfb658e84c97de8a692ea73829f"
 # It says that it is UTF-16, which says nothing once it is a `String`.
 LEFT_OUT = ["eduni/errata-2e/E61.xml"]
 
@@ -99,6 +103,9 @@ if hashlib.sha256(archive).hexdigest() != SHA256:
 with tempfile.TemporaryDirectory() as scratch:
     tarfile.open(fileobj=io.BytesIO(archive)).extractall(scratch, filter="data")
     all_cases = list(cases(scratch + "/xmlconf"))
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "xmlconf.json"), "w", encoding="utf8") as out:
-    json.dump(all_cases, out, ensure_ascii=False, separators=(",", ":"))
+made = json.dumps(all_cases, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+if hashlib.sha256(made).hexdigest() != MADE:
+    raise SystemExit(f"{EXPAT_VERSION} reads some of the cases differently than expat 2.11.0, so nothing was written")
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "xmlconf.json"), "wb") as out:
+    out.write(made)
 print(len(all_cases), "cases,", sum(c["expected"] not in ("wrong", None) for c in all_cases), "with a tree")
